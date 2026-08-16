@@ -288,7 +288,17 @@ class TaskManager(QObject):
         elif outcome == "failed":
             task.retry_count += 1
             task.error = message
-            if task.retry_count <= task.max_retries:
+            failure_info = result if isinstance(result, dict) else {}
+            preserve_work = bool(failure_info.get("preserve_work"))
+            if preserve_work:
+                task.state = TaskState.FAILED
+                task.phase = TaskPhase.NONE
+                task.wait_reason = WaitReason.NONE
+                task.retry_at = 0.0
+                task.status_detail = (
+                    "合併失敗，完整分片已保留；按「重試」會略過下載並重新合併"
+                )
+            elif task.retry_count <= task.max_retries:
                 delay = min(60, 5 * (2 ** (task.retry_count - 1)))
                 task.state = TaskState.RETRY_WAIT
                 task.phase = TaskPhase.NONE

@@ -93,6 +93,7 @@ class TaskWorker(QObject):
     @Slot()
     def run(self) -> None:
         partial: Path | None = None
+        segments_complete = False
         try:
             output_root = self.task.output_path
             output_root.mkdir(parents=True, exist_ok=True)
@@ -128,7 +129,6 @@ class TaskWorker(QObject):
                     state = json.loads(state_path.read_text(encoding="utf-8"))
                     if (
                         state.get("identity_key") == plan.identity_key
-                        and state.get("playlist_url") == plan.playlist_url
                         and state.get("segments") == plan.segments
                     ):
                         done = {int(value) for value in state.get("done", [])}
@@ -140,11 +140,15 @@ class TaskWorker(QObject):
                 name = self.provider.segment_filename(url, index)
                 return segment_dir / f"{index:06d}_{name}"
 
-            for index in list(done):
-                if index < 1 or index > len(plan.segments):
-                    done.discard(index)
-                elif not ts_file_valid(segment_path(index, plan.segments[index - 1])):
-                    done.discard(index)
+            done = {
+                index
+                for index in done
+                if 1 <= index <= len(plan.segments)
+                and ts_file_valid(segment_path(index, plan.segments[index - 1]))
+            }
+            for index, segment in enumerate(plan.segments, start=1):
+                if ts_file_valid(segment_path(index, segment)):
+                    done.add(index)
 
             def save_state() -> None:
                 atomic_write_json(
@@ -232,12 +236,16 @@ class TaskWorker(QObject):
             paths = [segment_path(i, segment) for i, segment in enumerate(plan.segments, 1)]
             if not all(ts_file_valid(path) for path in paths):
                 raise RuntimeError("合併前發現缺少或損毀的分片")
+            segments_complete = True
             partial = work_dir / f"{plan.slug}.partial.mp4"
             try:
                 partial.unlink(missing_ok=True)
             except OSError:
                 pass
-            mux_ts_to_mp4(paths, partial, self.control.checkpoint)
+            muxer = mux_ts_to_mp4(
+                paths, partial, self.control.checkpoint, self._log
+            )
+            self._log(f"{muxer} 合併完成，正在驗證 MP4")
             if not validate_media(partial):
                 raise RuntimeError("合併後的 MP4 未通過媒體驗證")
 
@@ -271,4 +279,13 @@ class TaskWorker(QObject):
             self._finish("canceled", "任務已取消")
         except Exception as exc:
             self._log(traceback.format_exc())
-            self._finish("failed", str(exc))
+            self._finish(
+                "failed",
+                str(exc),
+                {
+                    "preserve_work": segments_complete,
+                    "failure_phase": (
+                        "merging" if segments_complete else self.task.phase.value
+                    ),
+                },
+            )
