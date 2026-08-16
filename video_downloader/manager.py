@@ -102,6 +102,8 @@ class TaskManager(QObject):
         task.wait_reason = WaitReason.NONE
         task.error = ""
         task.retry_at = 0.0
+        task.speed_bps = 0.0
+        task.eta_seconds = 0.0
         task.status_detail = "等待排程"
         self._append_log(task, "已要求啟動／恢復")
         self._changed(task)
@@ -280,6 +282,8 @@ class TaskManager(QObject):
             task.phase = TaskPhase.NONE
             task.wait_reason = WaitReason.USER_PAUSED
             task.status_detail = "使用者暫停"
+            task.speed_bps = 0.0
+            task.eta_seconds = 0.0
         elif outcome == "canceled":
             task.state = TaskState.CANCELED
             task.phase = TaskPhase.NONE

@@ -33,6 +33,22 @@ class CancelRequested(Exception):
     pass
 
 
+def calculate_run_metrics(
+    run_bytes: int,
+    run_segments: int,
+    remaining_segments: int,
+    elapsed_seconds: float,
+) -> tuple[float, float]:
+    """只依本次啟動後的新下載量計算速度與剩餘時間。"""
+    if run_bytes <= 0 or run_segments <= 0 or elapsed_seconds <= 0:
+        return 0.0, 0.0
+    speed_bps = run_bytes / elapsed_seconds
+    eta_seconds = (
+        elapsed_seconds * max(0, remaining_segments) / run_segments
+    )
+    return speed_bps, eta_seconds
+
+
 class TaskControl:
     def __init__(self) -> None:
         self._pause = threading.Event()
@@ -169,8 +185,14 @@ class TaskWorker(QObject):
                 for i in done
                 if ts_file_valid(segment_path(i, plan.segments[i - 1]))
             )
-            started = time.monotonic()
+            run_bytes = 0
+            run_segments = 0
+            run_started = time.monotonic()
             self._phase(TaskPhase.DOWNLOADING, f"{len(done)}/{total} 分片")
+            self.progress.emit(
+                self.task.task_id, self.run_id, len(done), total,
+                bytes_done, 0.0, 0.0,
+            )
             session = requests.Session()
             session.headers.update(plan.headers)
 
@@ -178,12 +200,6 @@ class TaskWorker(QObject):
                 self.control.checkpoint()
                 destination = segment_path(index, segment)
                 if index in done and ts_file_valid(destination):
-                    elapsed = max(0.001, time.monotonic() - started)
-                    self.progress.emit(
-                        self.task.task_id, self.run_id, index, total,
-                        bytes_done, bytes_done / elapsed,
-                        elapsed * (total - index) / max(index, 1),
-                    )
                     continue
 
                 temp = destination.with_suffix(destination.suffix + ".part")
@@ -199,7 +215,10 @@ class TaskWorker(QObject):
                             raise RuntimeError("伺服器回傳的內容不是 MPEG-TS 分片")
                         temp.write_bytes(response.content)
                         temp.replace(destination)
-                        bytes_done += destination.stat().st_size
+                        chunk_size = destination.stat().st_size
+                        run_bytes += chunk_size
+                        run_segments += 1
+                        bytes_done += chunk_size
                         done.add(index)
                         save_state()
                         last_error = None
@@ -222,11 +241,16 @@ class TaskWorker(QObject):
                     raise RuntimeError(
                         f"分片 {index}/{total} 重試後仍下載失敗"
                     ) from last_error
-                elapsed = max(0.001, time.monotonic() - started)
+                elapsed = max(0.001, time.monotonic() - run_started)
+                speed_bps, eta_seconds = calculate_run_metrics(
+                    run_bytes,
+                    run_segments,
+                    total - len(done),
+                    elapsed,
+                )
                 self.progress.emit(
-                    self.task.task_id, self.run_id, index, total,
-                    bytes_done, bytes_done / elapsed,
-                    elapsed * (total - index) / max(index, 1),
+                    self.task.task_id, self.run_id, len(done), total,
+                    bytes_done, speed_bps, eta_seconds,
                 )
                 if index == 1 or index % 50 == 0 or index == total:
                     self._log(f"已完成分片 {index}/{total}")

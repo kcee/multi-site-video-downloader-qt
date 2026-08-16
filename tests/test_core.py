@@ -9,6 +9,7 @@ from video_downloader.models import DownloadTask, TaskState, WaitReason
 from PySide6.QtCore import QCoreApplication
 from video_downloader.manager import TaskManager
 from video_downloader.mux import _safe_stream_time_base
+from video_downloader.worker import calculate_run_metrics
 from video_downloader.persistence import TaskStore
 from video_downloader.providers.registry import ProviderRegistry
 from video_downloader.scheduler import build_schedule
@@ -163,6 +164,16 @@ class MergeRegressionTests(unittest.TestCase):
             self.assertEqual(task.state, TaskState.FAILED)
             self.assertTrue(sentinel.is_file())
             self.assertIn("完整分片已保留", task.status_detail)
+
+    def test_resume_metrics_ignore_previous_downloads(self) -> None:
+        speed, eta = calculate_run_metrics(
+            run_bytes=2_000_000,
+            run_segments=2,
+            remaining_segments=8,
+            elapsed_seconds=4.0,
+        )
+        self.assertEqual(speed, 500_000.0)
+        self.assertEqual(eta, 16.0)
 
 
 if __name__ == "__main__":
