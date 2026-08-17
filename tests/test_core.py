@@ -6,11 +6,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video_downloader.models import DownloadTask, TaskState, WaitReason
+from PySide6.QtCore import QCoreApplication
+from video_downloader.manager import TaskManager
+from video_downloader.mux import _safe_stream_time_base
+from video_downloader.worker import calculate_run_metrics
+from video_downloader.persistence import TaskStore
 from video_downloader.providers.registry import ProviderRegistry
 from video_downloader.scheduler import build_schedule
 from video_downloader.storage import (
     find_completed_download,
     record_completed_download,
+    task_work_dir,
 )
 
 
@@ -107,6 +113,67 @@ class ExistingDownloadTests(unittest.TestCase):
                     root, "missav:/sample", "sample"
                 )
             self.assertEqual(found, video.resolve())
+
+
+class MergeRegressionTests(unittest.TestCase):
+    def test_time_base_getter_exception_is_tolerated(self) -> None:
+        class DecoderContext:
+            @property
+            def time_base(self):
+                raise RuntimeError("Cannot access 'time_base' as a decoder")
+
+        class OutputStream:
+            time_base = None
+            codec_context = DecoderContext()
+
+        self.assertIsNone(_safe_stream_time_base(OutputStream()))
+
+    def test_merge_failure_preserves_completed_segments(self) -> None:
+        QCoreApplication.instance() or QCoreApplication([])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = ProviderRegistry()
+            registry.discover()
+            manager = TaskManager(registry, TaskStore(root / "tasks.json"))
+            task = DownloadTask(
+                url="https://missav.ai/sample",
+                provider_id="missav",
+                output_root=str(root),
+                identity_key="missav:sample",
+            )
+            manager.tasks[task.task_id] = task
+            work_dir = task_work_dir(root, task.task_id)
+            work_dir.mkdir(parents=True)
+            sentinel = work_dir / "segments-preserved.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+
+            with patch.object(manager, "_is_current", return_value=True):
+                manager._on_finished(
+                    task.task_id,
+                    "test-run",
+                    "failed",
+                    {
+                        "message": "mux failed",
+                        "data": {
+                            "preserve_work": True,
+                            "failure_phase": "merging",
+                        },
+                    },
+                )
+
+            self.assertEqual(task.state, TaskState.FAILED)
+            self.assertTrue(sentinel.is_file())
+            self.assertIn("完整分片已保留", task.status_detail)
+
+    def test_resume_metrics_ignore_previous_downloads(self) -> None:
+        speed, eta = calculate_run_metrics(
+            run_bytes=2_000_000,
+            run_segments=2,
+            remaining_segments=8,
+            elapsed_seconds=4.0,
+        )
+        self.assertEqual(speed, 500_000.0)
+        self.assertEqual(eta, 16.0)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,22 @@ class CancelRequested(Exception):
     pass
 
 
+def calculate_run_metrics(
+    run_bytes: int,
+    run_segments: int,
+    remaining_segments: int,
+    elapsed_seconds: float,
+) -> tuple[float, float]:
+    """只依本次啟動後的新下載量計算速度與剩餘時間。"""
+    if run_bytes <= 0 or run_segments <= 0 or elapsed_seconds <= 0:
+        return 0.0, 0.0
+    speed_bps = run_bytes / elapsed_seconds
+    eta_seconds = (
+        elapsed_seconds * max(0, remaining_segments) / run_segments
+    )
+    return speed_bps, eta_seconds
+
+
 class TaskControl:
     def __init__(self) -> None:
         self._pause = threading.Event()
@@ -93,6 +109,7 @@ class TaskWorker(QObject):
     @Slot()
     def run(self) -> None:
         partial: Path | None = None
+        segments_complete = False
         try:
             output_root = self.task.output_path
             output_root.mkdir(parents=True, exist_ok=True)
@@ -128,7 +145,6 @@ class TaskWorker(QObject):
                     state = json.loads(state_path.read_text(encoding="utf-8"))
                     if (
                         state.get("identity_key") == plan.identity_key
-                        and state.get("playlist_url") == plan.playlist_url
                         and state.get("segments") == plan.segments
                     ):
                         done = {int(value) for value in state.get("done", [])}
@@ -140,11 +156,15 @@ class TaskWorker(QObject):
                 name = self.provider.segment_filename(url, index)
                 return segment_dir / f"{index:06d}_{name}"
 
-            for index in list(done):
-                if index < 1 or index > len(plan.segments):
-                    done.discard(index)
-                elif not ts_file_valid(segment_path(index, plan.segments[index - 1])):
-                    done.discard(index)
+            done = {
+                index
+                for index in done
+                if 1 <= index <= len(plan.segments)
+                and ts_file_valid(segment_path(index, plan.segments[index - 1]))
+            }
+            for index, segment in enumerate(plan.segments, start=1):
+                if ts_file_valid(segment_path(index, segment)):
+                    done.add(index)
 
             def save_state() -> None:
                 atomic_write_json(
@@ -165,8 +185,14 @@ class TaskWorker(QObject):
                 for i in done
                 if ts_file_valid(segment_path(i, plan.segments[i - 1]))
             )
-            started = time.monotonic()
+            run_bytes = 0
+            run_segments = 0
+            run_started = time.monotonic()
             self._phase(TaskPhase.DOWNLOADING, f"{len(done)}/{total} 分片")
+            self.progress.emit(
+                self.task.task_id, self.run_id, len(done), total,
+                bytes_done, 0.0, 0.0,
+            )
             session = requests.Session()
             session.headers.update(plan.headers)
 
@@ -174,12 +200,6 @@ class TaskWorker(QObject):
                 self.control.checkpoint()
                 destination = segment_path(index, segment)
                 if index in done and ts_file_valid(destination):
-                    elapsed = max(0.001, time.monotonic() - started)
-                    self.progress.emit(
-                        self.task.task_id, self.run_id, index, total,
-                        bytes_done, bytes_done / elapsed,
-                        elapsed * (total - index) / max(index, 1),
-                    )
                     continue
 
                 temp = destination.with_suffix(destination.suffix + ".part")
@@ -195,7 +215,10 @@ class TaskWorker(QObject):
                             raise RuntimeError("伺服器回傳的內容不是 MPEG-TS 分片")
                         temp.write_bytes(response.content)
                         temp.replace(destination)
-                        bytes_done += destination.stat().st_size
+                        chunk_size = destination.stat().st_size
+                        run_bytes += chunk_size
+                        run_segments += 1
+                        bytes_done += chunk_size
                         done.add(index)
                         save_state()
                         last_error = None
@@ -218,11 +241,16 @@ class TaskWorker(QObject):
                     raise RuntimeError(
                         f"分片 {index}/{total} 重試後仍下載失敗"
                     ) from last_error
-                elapsed = max(0.001, time.monotonic() - started)
+                elapsed = max(0.001, time.monotonic() - run_started)
+                speed_bps, eta_seconds = calculate_run_metrics(
+                    run_bytes,
+                    run_segments,
+                    total - len(done),
+                    elapsed,
+                )
                 self.progress.emit(
-                    self.task.task_id, self.run_id, index, total,
-                    bytes_done, bytes_done / elapsed,
-                    elapsed * (total - index) / max(index, 1),
+                    self.task.task_id, self.run_id, len(done), total,
+                    bytes_done, speed_bps, eta_seconds,
                 )
                 if index == 1 or index % 50 == 0 or index == total:
                     self._log(f"已完成分片 {index}/{total}")
@@ -232,12 +260,16 @@ class TaskWorker(QObject):
             paths = [segment_path(i, segment) for i, segment in enumerate(plan.segments, 1)]
             if not all(ts_file_valid(path) for path in paths):
                 raise RuntimeError("合併前發現缺少或損毀的分片")
+            segments_complete = True
             partial = work_dir / f"{plan.slug}.partial.mp4"
             try:
                 partial.unlink(missing_ok=True)
             except OSError:
                 pass
-            mux_ts_to_mp4(paths, partial, self.control.checkpoint)
+            muxer = mux_ts_to_mp4(
+                paths, partial, self.control.checkpoint, self._log
+            )
+            self._log(f"{muxer} 合併完成，正在驗證 MP4")
             if not validate_media(partial):
                 raise RuntimeError("合併後的 MP4 未通過媒體驗證")
 
@@ -271,4 +303,13 @@ class TaskWorker(QObject):
             self._finish("canceled", "任務已取消")
         except Exception as exc:
             self._log(traceback.format_exc())
-            self._finish("failed", str(exc))
+            self._finish(
+                "failed",
+                str(exc),
+                {
+                    "preserve_work": segments_complete,
+                    "failure_phase": (
+                        "merging" if segments_complete else self.task.phase.value
+                    ),
+                },
+            )
